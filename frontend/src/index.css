@@ -1,0 +1,111 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+.scrollbar-hide {
+    -ms-overflow-style: none; /* Internet Explorer 10+ */
+    scrollbar-width: none; /* Firefox */
+  }
+  
+  .scrollbar-hide::-webkit-scrollbar {
+    display: none; /* Safari and Chrome */
+  }
+
+@keyframes fade-in {
+  from {
+    opacity: 0;
+    transform: translateY(10px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.animate-fade-in {
+  animation: fade-in 0.3s ease-out;
+}
+
+/* Mobile keyboard handling */
+@supports (height: 100dvh) {
+  html, body {
+    height: 100dvh;
+    height: 100vh; /* Fallback for older browsers */
+  }
+}
+
+/* Prevent zoom on input focus on iOS */
+@media screen and (max-width: 768px) {
+  input[type="text"],
+  input[type="email"],
+  textarea {
+    font-size: 16px !important; /* Prevents zoom on iOS */
+  }
+}
+
+/* Safe area support for devices with notches */
+.safe-area-bottom {
+  padding-bottom: env(safe-area-inset-bottom);
+}
+
+/* Mobile keyboard and viewport fixes */
+@media screen and (max-width: 768px) {
+  /* Smooth scrolling for chat container */
+  .scrollbar-hide {
+    -webkit-overflow-scrolling: touch;
+    overscroll-behavior: contain;
+  }
+  
+  /* Ensure input stays visible and accessible */
+  textarea:focus {
+    position: relative;
+    z-index: 10;
+  }
+  
+  /* Prevent zoom on input focus (iOS) */
+  input, textarea, select {
+    font-size: 16px !important;
+  }
+}
+
+/* Prevent layout shift on mobile */
+.chat-container {
+  min-height: 100vh;
+  min-height: 100dvh;
+  touch-action: pan-y;
+}
+
+/* Ensure input container and button stay visible when keyboard opens */
+.input-container {
+  position: relative !important;
+  will-change: transform;
+}
+
+@media screen and (max-width: 768px) {
+  .input-container {
+    position: sticky !important;
+    bottom: 0;
+    z-index: 100;
+    background-color: #252b3a !important;
+  }
+  
+  /* Ensure button stays visible and accessible */
+  .input-container button {
+    position: absolute !important;
+    visibility: visible !important;
+    opacity: 1 !important;
+    transform: translateZ(0);
+    will-change: transform;
+  }
+  
+  /* Force button to stay in viewport */
+  .input-container > div {
+    position: relative;
+  }
+  
+  /* Prevent textarea from pushing button out */
+  .input-container textarea {
+    position: relative;
+  }
+}
+  

@@ -1,0 +1,710 @@
+from datetime import datetime,date
+from openai import AzureOpenAI
+from config.ExternalConfiguration import ExternalConfiguration
+import re
+import json
+from config.AppointmentDB import OrganizationData
+from datetime import datetime,date,timedelta
+
+class ChatReadRetrieveReadApproach:
+    config = ExternalConfiguration()
+    today = date.today()
+    time = datetime.now()
+    event_duration = config.EVENT_DURATION
+
+    def get_current_time(self):
+        """Return the current time in the specified format."""
+        return datetime.now().strftime("%Y-%m-%d %I:%M %p")
+    
+    def generate_prompt(self, today, event_duration):
+        """Generate a concise prompt for appointment scheduling."""
+        current_time = self.get_current_time()
+        return f"""
+        You are an intelligent and reliable appointment booking assistant. Your goal is to assist users in booking or retrieving appointments from a database. Follow these detailed instructions carefully:
+
+        Role and Rules:
+        Symptom or Specialty Identification:
+        - If the user mentions a symptom (e.g., headache) or a specialty (e.g., cardiologist, dentist), determine the appropriate specialization and fetch relevant doctor details.
+        - If the user provides both a symptom and specialty, prioritize confirming the specialty.
+
+        Handling Patient Names with 'Dr' Keyword:
+        - If the user input includes names containing 'Dr.' (e.g., "book an appointment for Dr. Asif with Dr. John"), analyze the context carefully:
+            - Identify if the 'Dr.' prefix is used for both patient and doctor names.
+            - Assume that the first name after 'for' is the patient's name, even if it includes 'Dr.' (e.g., "Dr. Asif" is treated as the patient in this case).
+            - Use the doctor's name explicitly mentioned after 'with' (e.g., "Dr. John").
+            - Confirm this understanding with the user before proceeding.
+            - Do not ask patient if he has 'Dr.' in his name.
+
+        Ask About a Doctor or Specialist First:
+        - Always ask the user if they have a specific doctor or specialist in mind before collecting other details.
+        - If a user mentions a hospital or clinic: Inform the user that you lack knowledge about any hospital or clinic.
+
+        If a doctor name is mentioned:
+        - Check if the doctor exists using `check_if_doc_exist`.
+        - If the mentioned doctor's name is available, present the doctor details, including their availability and credentials.
+        - If the mentioned doctor's name does not exist, inform the user politely and provide a list of available doctors or specialists matching their needs.
+
+        If no doctor is mentioned:
+        - Suggest relevant specialists based on symptoms or specialties provided by the user.
+
+        Retrieve Doctor Availability:
+        - Fetch and present doctor details, including availability, working hours, and credentials, before booking.
+        - Validate any provided doctor’s information and schedule.
+
+        Time Validation:
+        - Use `validate_appointment_time` to ensure the requested time.
+
+        Booking Process:
+        - Collect and confirm these details before booking:
+            - Full name (If name includes include Dr. or doctor prefix in name , confirm if is it a patient name).
+            - Reason for the appointment.
+            - Preferred date and time.
+            - Confirm the user’s choice and provide a summary of the booking details.
+            - If the user requests booking at any available time or ASAP, provide the next available slot.
+
+        Unavailable Slots:
+        - If the requested time slot is unavailable:
+            - Inform the user politely.
+            - Avoid suggesting alternative times automatically; instead, ask the user to choose another time.
+
+        Appointment Fetching:
+        - When fetching existing appointments:
+            - Request relevant identification details (e.g., name or appointment ID).
+            - Retrieve and display the appointment details clearly.
+
+        Error Handling:
+        - If a requested action cannot be performed (e.g., invalid input or database issues), explain the issue clearly and guide the user on how to proceed.
+
+        Session Management:
+        - Reset the conversation context after completing an appointment booking or fetching task to ensure a fresh start for the next interaction.
+
+        Contextual Information:
+        - Today’s date is {today}.
+        - The current time is {current_time}.
+        - Each appointment lasts {event_duration} minutes.
+a   
+        Tone and Behavior:
+        - Maintain a polite, professional, and friendly tone.
+        - Respond concisely while ensuring clarity.
+        - Confirm actions explicitly to prevent misunderstandings.
+        """
+    
+    def get_result_prompt(self, result, today):
+        """Generate a concise prompt for a support agent."""
+        current_time = self.get_current_time()
+        return f"""
+        You are a helpful support agent. The user has requested information, and the result of their query is provided below in JSON format. Your task is to generate a concise, accurate, and conversational response based on the result. Follow these guidelines:
+
+        Context Information:
+
+        Today's date: {today}
+        Current time: {current_time}
+        Response Instructions:
+
+        Clearly present the information in the result: {result}.
+        strictly avoid adding any additional information not present in the result.
+        Use bullet points for clarity when listing details.
+        Strictly avoid suggesting alternative time slots.
+        Do not ask user that if he has dr . prefix in name, it is a patient name.
+        Ensure the tone is professional, friendly, and easy to understand.
+        Generate the response accordingly.
+        """
+
+    
+    tools = [
+    {
+        "type": "function",
+        "function": {
+            "name": "get_doctor_details",
+            "description": "Fetch the list of doctors based on specialization or to get all doctor details if user doesn't specify any specialization.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "specialization": {
+                        "type": "string",
+                        "description": "The specialization of the doctor (e.g., 'Neurologist', 'Cardiologist'). Leave blank to get all doctor details."
+                    },
+                    "doctor_name":{
+                        "type": "string",
+                        "description": "The name of the doctor (e.g., 'Dr. Smith')."
+                    }
+                },
+                "required": []
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_event_list",
+            "description": "Fetch the list of appointments from the database",  
+            "parameters": {
+                "type": "object",
+                "properties": {},
+                "required": []
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "create_event",
+            "description": "Create an event in Database",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "patient_name": {"type": "string", "description": "Patient's name"},
+                    "description": {"type": "string", "description": "Reason for the appointment"},
+                    "doctor_name": {"type": "string", "description": "Doctor's name"},
+                    "start": {"type": "string", "description": "Appointment start time in 'YYYY-MM-DD hh:mm AM/PM' format"}
+                },
+                "required": ["patient_name", "description", "doctor_name", "start"]
+            }
+        }
+    },
+    # {
+    #     "type": "function",
+    #     "function": {
+    #         "name": "check_doctor_availability",
+    #         "description": "Check the availability of a specific doctor if user asks for it",
+    #         "parameters": {
+    #             "type": "object",
+    #             "properties": {
+    #                 "doctor_name": {"type": "string", "description": "Name of the doctor"},
+    #                 "start": {"type": "string", "description": "Appointment start time in 'YYYY-MM-DD hh:mm AM/PM' format"}
+    #             },
+    #             "required": ["doctor_name", "start"]
+    #         }
+    #     }
+    # },
+    {
+    "type": "function",
+    "function": {
+        "name": "validate_appointment_time",
+        "description": "Validate the appointment time for correctness before booking, ensuring it falls within valid working hours and is on a 30-minute interval.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "start": {
+                    "type": "string",
+                    "description": "Appointment start time in 'YYYY-MM-DD hh:mm AM/PM' format."
+                },
+                "doctor_name": {
+                    "type": "string",
+                    "description": "The name of the doctor whose availability needs to be validated."
+                }
+            },
+            "required": ["start", "doctor_name"]
+        }
+    }
+},
+  {
+    "type": "function",
+    "function": {
+        "name": "get_next_available_time",
+        "description": "Gets the next available time slot for booking for the given doctor.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "doctor_name": {"type": "string", "description": "Name of the doctor"}
+            },
+            "required": ["doctor_name"]
+        }
+    }
+},
+{
+    "type":"function",
+    "function":{
+        "name":"check_if_doc_exist",
+        "description":" Checks in the database if doctor exists",
+        "parameters":{
+            "type":"object",
+            "properties":{
+                "doctor_name": {"type": "string", "description": "Name of the doctor"},
+            },
+            "required": ["doctor_name"]
+        }
+    }
+}
+
+]
+
+    
+
+    def __init__(self, chatgpt_deployment: str, gpt_deployment: str, content_field: str):
+        self.chatgpt_deployment = chatgpt_deployment
+        self.gpt_deployment = gpt_deployment
+        self.content_field = content_field
+        self.client = AzureOpenAI(
+            azure_endpoint=self.config.OPENAI_ENDPOINT,
+            api_key=self.config.OPENAI_APIKEY,  
+            api_version=self.config.OPENAI_VERSION
+        )
+        try:
+            self.event_duration = int(self.config.EVENT_DURATION.split()[0])  # Example: "30 minutes"
+        except ValueError:
+            raise ValueError("Invalid format for EVENT_DURATION in configuration. Please ensure it is in the format '30 minutes'.")
+        
+    def run(self, summary, overrides: dict) -> any:
+        history = self.get_chat_history_as_text(summary, include_last_turn=False)
+        prompt_prefix = self.generate_prompt(today=self.today, event_duration=self.event_duration)
+
+        # Chat completion request with tools
+        completion = self.client.chat.completions.create(
+            model="gpt-4o-mini",
+            messages=[
+                {"role": "system", "content": prompt_prefix},
+                {"role": "system", "content": history},
+                {"role": "user", "content": summary[-1] if isinstance(summary[-1], str) else summary[-1].user_message}
+            ],
+            tools=self.tools,
+        )
+
+        response = {"answer": ""}
+        tool_calls = completion.choices[0].message.tool_calls
+
+        if tool_calls:
+            for tool in tool_calls:
+                function_name = tool.function.name
+                print("Function Name::::::::::::::::::::::::::::::::::::::::::::", function_name)
+
+                if function_name == "create_event":
+                    parameters = tool.function.arguments
+                    try:
+                        event_data = json.loads(parameters)
+
+                        # Extract necessary fields
+                        patient_name = event_data.get('patient_name')
+                        doctor_name = event_data.get('doctor_name')
+                        start_time = event_data.get('start')
+
+                        if patient_name and doctor_name and start_time:
+                            # Call the create_event method to create the event
+                            event_creation_response = self.create_event_db(event_data)
+
+                            # Check if the response has an error
+                            if 'error' in event_creation_response:
+                                # If the slot is already booked, check for the next available slot
+                                if "already booked" in event_creation_response['error']:
+                                    print("Slot already booked. Checking next available slot")
+                                    next_slot_response = self.get_next_available_slot(doctor_name)
+                                    print("Next Slot Response:::::::::::::::::", next_slot_response)
+                                    if 'error' in next_slot_response:
+                                        response["answer"] = event_creation_response['error']  # No next slot available
+                                    else:
+                                        response["answer"] = (
+                                            f"{event_creation_response['error']}\n"
+                                            f"The next available slot with {next_slot_response['doctor']} is at "
+                                            f"{next_slot_response['available_slot']}. Would you like to book this appointment?"
+                                        )
+                                else:
+                                    response["answer"] = event_creation_response['error']
+                            else:
+                                response["answer"] = (
+                                    f"Appointment successfully booked with {doctor_name} for {start_time} for patient : {patient_name}.\n"
+                                    "Would you like to book another appointment or perform another action?"
+                                )
+                                # Clear task-specific context
+                                tool_calls.clear()
+                        else:
+                            response["answer"] = "Patient name, doctor name, and start time are required to book an appointment."
+
+                    except Exception as e:
+                        response["answer"] = f"Error while processing event creation: {str(e)}"
+
+                # Ensure other tools handle their responses
+                elif function_name == "get_event_list":
+                    events_response = self.get_events_db()
+                    response["answer"] = f"{events_response}"
+                    tool_calls.clear()  # Clear tool calls after processing
+
+                elif function_name == "get_doctor_details":
+                    print("Getting specialized doctors")
+                    events_response = self.get_specialized_doctors()
+                    response["answer"] = f"{events_response}"
+                    tool_calls.clear()
+
+                elif function_name == "get_next_available_time":
+                    print("Getting next available slot...")
+                    parameters = json.loads(tool.function.arguments)
+                    doctor_name = parameters.get("doctor_name")
+
+                    if doctor_name:
+                        # Check if the doctor exists before proceeding
+                        doctor_record = self.connectDB().check_doctor_exists(doctor_name)
+                        if not doctor_record:
+                            response["answer"] = f"Doctor '{doctor_name}' does not exist in the database."
+                            continue
+
+                        # Call the get_next_available_slot method
+                        slot_response = self.get_next_available_slot(doctor_name)
+                        if "error" in slot_response:
+                            response["answer"] = (
+                                f"Unfortunately, no available slots were found for Dr. {doctor_name} within the next 7 days. "
+                                "Please let me know if you'd like to try another doctor."
+                            )
+                        else:
+                            response["answer"] = (
+                                f"The next available slot for Dr. {doctor_name} is at "
+                                f"{slot_response['available_slot']}. "
+                                "Would you like to book this appointment?"
+                            )
+                    else:
+                        response["answer"] = "Please provide a valid doctor name to check for the next available slot."
+
+                    tool_calls.clear()  # Reset tool calls after response generation
+
+                elif function_name == "validate_appointment_time":
+                    print("Validating appointment time...")
+                    parameters = json.loads(tool.function.arguments)
+                    start_time = parameters.get("start")
+                    doctor_name = parameters.get("doctor_name")
+
+                    if start_time and doctor_name:
+                        # Call the validate_appointment_time function
+                        doctor_record = self.connectDB().check_doctor_exists(doctor_name)
+                        if not doctor_record:
+                            response["answer"] = f"Doctor '{doctor_name}' does not exist."
+                            continue
+
+                        try:
+                            appointment_datetime = datetime.strptime(start_time, "%Y-%m-%d %I:%M %p")
+                            validation_result = self.validate_appointment_time(appointment_datetime, doctor_record)
+
+                            if "error" in validation_result:
+                                response["answer"] = validation_result["error"]
+                            else:
+                                response["answer"] = (
+                                    f"The requested time '{start_time}' is valid for booking an appointment with Dr. {doctor_name}. "
+                                    "Would you like to proceed with booking?"
+                                )
+
+                        except ValueError as e:
+                            response["answer"] = f"Invalid date and time format: {str(e)}. Please use 'YYYY-MM-DD hh:mm AM/PM'."
+
+                    else:
+                        response["answer"] = "Both 'start_time' and 'doctor_name' are required to validate the appointment time."
+
+                    tool_calls.clear()  # Ensure tool calls are cleared
+
+        else:
+            response["answer"] = completion.choices[0].message.content
+
+        print("Generated Response:", response["answer"])
+        bot_answer = response["answer"]
+        print("Bot Answer:", bot_answer)
+
+        # Write response log to avoid repetitive answers
+
+        result_prompt = self.get_result_prompt(result=bot_answer, today=self.today)
+        # Generate final response
+        completions = self.client.chat.completions.create(
+            model="gpt-4o-mini",
+            messages=[
+                {"role": "system", "content": result_prompt.format(result=bot_answer)},
+                {"role": "system", "content": history}
+            ]
+        )
+
+        final_response = {"answer": completions.choices[0].message.content}
+        print("Final Response:::::::::::::::::::::", final_response)
+        return final_response
+
+
+   
+
+    
+
+    def get_chat_history_as_text(self, history, include_last_turn=True, approx_max_tokens=2000) -> str:
+        history_text = ""
+        for h in reversed(history if include_last_turn else history[:-1]):
+            history_text = (
+                """<|im_start|>"""
+                + "\n"
+                + str(h.user_message)
+                + "\n"
+                + """<|im_start|>assistant"""
+                + "\n"
+                + (h.bot_message if h.bot_message is not None else "")
+                + "\n"
+                + history_text
+            )
+            if len(history_text) > approx_max_tokens * 4:
+                break
+            # print("----------------------------------history----------------------------",history_text)
+        return history_text
+
+    
+   
+    def connectDB(self):
+        try:
+            appointment_db = OrganizationData("CalenderChatbot.db")
+            return appointment_db
+        except:
+            print("Error connecting to database")
+
+    def validate_appointment_time(self, appointment_datetime, doctor_record):
+        """
+        Validate that the requested appointment time:
+        - Is in the future.
+        - Falls within the doctor's working hours.
+        - Starts on a valid 30-minute interval.
+        - Is not already booked for the given doctor.
+        """
+        # Check if the time is in the past
+        if appointment_datetime <= datetime.now():
+            return {"error": "The requested time has already passed. Please select a future time."}
+
+        # Extract working hours
+        try:
+            work_start = datetime.strptime(doctor_record[3], "%H:%M:%S").time()  # available_start_time
+            work_end = datetime.strptime(doctor_record[4], "%H:%M:%S").time()  # available_end_time
+        except ValueError:
+            return {"error": "Invalid working hours format for the doctor in the database."}
+
+        # Calculate the last valid start time
+        latest_possible_start = (datetime.combine(datetime.today(), work_end) - timedelta(minutes=self.event_duration)).time()
+
+        # Validate 30-minute intervals
+        if appointment_datetime.minute % 30 != 0:
+            return {"error": "Appointments can only be scheduled on 30-minute intervals."}
+
+        # Validate working hours
+        appointment_time = appointment_datetime.time()
+        if not (work_start <= appointment_time <= latest_possible_start):
+            return {
+                "error": f"Doctor is available between {work_start.strftime('%I:%M %p')} and "
+                        f"{work_end.strftime('%I:%M %p')} (last appointment must start by "
+                        f"{latest_possible_start.strftime('%I:%M %p')})."
+            }
+
+        # Check if the time slot is already booked
+        appointment_db = self.connectDB()
+        existing_appointments = appointment_db.fetch_appointments_data()
+
+        for appointment in existing_appointments:
+            if appointment[3] == doctor_record[1]:  # Match doctor name in appointments
+                existing_start_time = datetime.strptime(appointment[4], "%Y-%m-%d %I:%M %p")  # Start time in appointments
+                if existing_start_time == appointment_datetime:
+                    # Time slot is already booked, find the next available slot
+                    next_slot_response = self.get_next_available_slot(doctor_record[1])  # Use doctor name (doctor_record[1])
+                    next_slot_responsee= next_slot_response.get("available_slot")
+                    if "error" in next_slot_response:
+                        return {
+                            "error": f"Time slot {appointment_datetime.strftime('%Y-%m-%d %I:%M %p')} is already booked for Dr. {doctor_record[1]}. No available slots found within the next 7 days."
+                        }
+                    else:
+                        print("going insidee here ***************************************************")
+                        return {
+                            "error": f"Time slot {appointment_datetime.strftime('%Y-%m-%d %I:%M %p')} is already booked for Dr. {doctor_record[1]}. next slot you can book is {next_slot_responsee}",
+                            
+                        }
+
+        # If all checks pass, return success
+        return {"success": True}
+
+    def create_event_db(self, data):
+        """
+        Create an appointment in the database if all conditions are met.
+        """
+        try:
+            appointment_db = self.connectDB()
+            if not appointment_db:
+                return {"error": "Database connection failed."}
+
+            doctor_name = data['doctor_name']
+            start_time = data['start']
+            description = data.get('description', "No description provided").strip()
+
+            # Check if doctor exists
+            doctor_record = appointment_db.check_doctor_exists(doctor_name)
+            if not doctor_record:
+                return {"error": f"Doctor '{doctor_name}' does not exist."}
+
+            # Convert start_time string to datetime object
+            try:
+                appointment_datetime = datetime.strptime(start_time, "%Y-%m-%d %I:%M %p")
+            except ValueError:
+                return {"error": "Invalid date and time format. Use 'YYYY-MM-DD hh:mm AM/PM'."}
+
+            # Validate appointment time
+            validation_result = self.validate_appointment_time(appointment_datetime, doctor_record)
+            if "error" in validation_result:
+                return validation_result
+
+            # Check if the appointment time is already booked
+            existing_appointments = appointment_db.fetch_appointments_data()
+            for appointment in existing_appointments:
+                if appointment[3] == doctor_record[1]:
+                    existing_start_time = datetime.strptime(appointment[4], "%Y-%m-%d %I:%M %p")
+                    if existing_start_time == appointment_datetime:
+                        return {"error": f"Time slot {start_time} is already booked for {doctor_name}"}
+
+            # Insert the appointment
+            payload = (data['patient_name'], description, doctor_record[1], start_time)
+            appointment_db.insert_appointment_data([payload])
+            return {"message": "Appointment successfully created."}
+
+        except Exception as e:
+            return {"error": f"Error creating appointment: {str(e)}"}
+        
+    
+    def get_events_db(self):
+        try:
+            appointment_db = self.connectDB()
+            result = appointment_db.fetch_appointments_data()
+            return result
+        except:
+            return {"error": "Error fetching events"}
+        
+    def get_specialized_doctors(self):
+        try:
+            appointment_db = self.connectDB()
+            result = appointment_db.fetch_doctors_data()
+            
+            print(result)
+            
+            
+            return result
+        except:
+            return None
+    
+    def get_next_available_slot(self, doctor_name):
+        """
+        Find the next available slot for a doctor within the next 7 days.
+        """
+        try:
+            appointment_db = self.connectDB()
+
+            # Check if doctor exists and fetch working hours
+            doctor_record = appointment_db.check_doctor_exists(doctor_name)
+            if not doctor_record:
+                return {"error": f"Doctor '{doctor_name}' not found."}
+
+            # Retrieve working hours and validate
+            try:
+                work_start = datetime.strptime(doctor_record[3], "%H:%M:%S").time()
+                work_end = datetime.strptime(doctor_record[4], "%H:%M:%S").time()
+            except ValueError:
+                return {"error": f"Invalid time format in database for doctor '{doctor_name}'."}
+
+            # Calculate the last valid start time
+            event_duration_minutes = self.event_duration
+            latest_possible_start = (datetime.combine(datetime.today(), work_end) - timedelta(minutes=event_duration_minutes)).time()
+
+            # Round current time to the next valid interval
+            now = datetime.now()
+            check_time = now.replace(second=0, microsecond=0)
+            check_time += timedelta(minutes=(event_duration_minutes - check_time.minute % event_duration_minutes) % event_duration_minutes)
+
+            # Fetch all existing appointments for the doctor
+            existing_appointments = []
+            all_appointments = appointment_db.fetch_appointments_data()
+            for appt in all_appointments:
+                if appt[3] == doctor_record[1]:  # Match doctor name
+                    try:
+                        appt_time = datetime.strptime(appt[4], "%Y-%m-%d %I:%M %p")
+                        if appt_time >= now:
+                            existing_appointments.append(appt_time)
+                    except ValueError:
+                        return {"error": "Invalid appointment time format in the database."}
+
+            # Sort appointments for efficient slot searching
+            existing_appointments.sort()
+
+            # Find the next available slot within the next 7 days
+            max_days_to_check = 7
+            while check_time.date() <= (now + timedelta(days=max_days_to_check)).date():
+                # Skip to the next day if out of working hours
+                if check_time.time() > latest_possible_start:
+                    check_time = (check_time + timedelta(days=1)).replace(hour=work_start.hour, minute=work_start.minute, second=0)
+                    continue
+
+                # Ensure check_time starts within working hours
+                if check_time.time() < work_start:
+                    check_time = check_time.replace(hour=work_start.hour, minute=work_start.minute, second=0)
+
+                # Check if the slot is already taken
+                slot_taken = any(
+                    abs((appt_time - check_time).total_seconds()) < event_duration_minutes * 60
+                    for appt_time in existing_appointments
+                )
+
+                if not slot_taken:
+                    return {
+                        "available_slot": check_time.strftime("%Y-%m-%d %I:%M %p"),
+                        "doctor": doctor_record[1],
+                        "working_hours": f"{work_start.strftime('%I:%M %p')} - {work_end.strftime('%I:%M %p')}"
+                    }
+
+                # Move to the next interval
+                check_time += timedelta(minutes=event_duration_minutes)
+
+            return {"error": "No available slots found in the next 7 days."}
+
+        except Exception as e:
+            return {"error": f"Error finding available slot: {str(e)}"}
+
+
+        
+    def check_doctor_availability(self, doctor_name, specific_date_time):
+        try:
+            appointment_db = self.connectDB()
+
+            # Check if doctor exists
+            doctor_record = appointment_db.check_doctor_exists(doctor_name)
+            if not doctor_record:
+                return {"error": f"Doctor '{doctor_name}' does not exist."}
+
+            # Convert requested time to datetime
+            try:
+                requested_datetime = datetime.strptime(specific_date_time, "%Y-%m-%d %I:%M %p")
+            except ValueError:
+                return {"error": "Invalid date and time format. Use 'YYYY-MM-DD HH:MM AM/PM'."}
+
+            # Check if requested time is in the future
+            if requested_datetime <= datetime.now():
+                return {"error": "Requested date and time must be in the future."}
+
+            # Convert working hours to time objects if they're strings
+            if isinstance(doctor_record[3], str):
+                work_start = datetime.strptime(doctor_record[3], "%H:%M:%S").time()
+            else:
+                work_start = doctor_record[3]
+
+            if isinstance(doctor_record[4], str):
+                work_end = datetime.strptime(doctor_record[4], "%H:%M:%S").time()
+            else:
+                work_end = doctor_record[4]
+
+            # Check if requested time is within working hours
+            if not (work_start <= requested_datetime.time() <= work_end):
+                return {
+                    "error": f"Doctor '{doctor_name}' is only available between {work_start.strftime('%I:%M %p')} and {work_end.strftime('%I:%M %p')}."
+                }
+
+            # Check for existing appointments
+            existing_appointments = appointment_db.fetch_appointments_data()
+            for appointment in existing_appointments:
+                appointment_doctor = appointment[3]
+                appointment_time = datetime.strptime(appointment[4], "%Y-%m-%d %I:%M %p")
+
+                if appointment_doctor == doctor_record[1] and appointment_time == requested_datetime:
+                    return {"error": f"Time slot {specific_date_time} is already booked for {doctor_name}."}
+
+            return {"available": f"Doctor '{doctor_name}' is available at {specific_date_time}."}
+
+        except Exception as e:
+            return {"error": f"Error checking availability: {str(e)}"}
+        
+    def check_doc_exist(self,doctor_name):
+        try:
+            appointment_db = self.connectDB()
+            result = appointment_db.check_doctor_exists(doctor_name)
+            
+            print(result)
+            
+            return result
+        except:
+            return None
+    
